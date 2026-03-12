@@ -2,7 +2,7 @@
 
 Build a custom Openflow flow that reads data from an Oracle database via JDBC, applies
 transformations (date standardization, state code decode, phone normalization), and loads
-it into a Snowflake table on a nightly schedule.
+it into a Snowflake table on a nightly schedule — all through the Openflow UI.
 
 ---
 
@@ -12,12 +12,12 @@ it into a Snowflake table on a nightly schedule.
 2. [Install Tooling](#2-install-tooling)
 3. [Create Deployment & Runtime (Control Plane UI)](#3-create-deployment--runtime-control-plane-ui)
 4. [Network Access (SPCS Only)](#4-network-access-spcs-only)
-5. [Discover Infrastructure & Create Profile](#5-discover-infrastructure--create-profile)
+5. [Open the NiFi Canvas](#5-open-the-nifi-canvas)
 6. [Snowflake Destination Setup](#6-snowflake-destination-setup)
-7. [Upload Oracle JDBC Driver](#7-upload-oracle-jdbc-driver)
-8. [Build the Flow (Python Script)](#8-build-the-flow-python-script)
-9. [Verify & Start](#9-verify--start)
-10. [Export as Importable Flow](#10-export-as-importable-flow)
+7. [Create Parameter Context & Upload JDBC Driver](#7-create-parameter-context--upload-jdbc-driver)
+8. [Build the Flow (UI Walkthrough)](#8-build-the-flow-ui-walkthrough)
+9. [Test & Start](#9-test--start)
+10. [Export & Import the Flow](#10-export--import-the-flow)
 11. [Troubleshooting](#11-troubleshooting)
 
 ---
@@ -72,51 +72,41 @@ A custom Openflow (NiFi) flow that:
 └─────────────────────┘
 ```
 
-### Controller Services
+### Components Used
 
-| Service | Purpose |
-|---------|---------|
-| `DBCPConnectionPool` | Oracle JDBC connection (ojdbc8 driver) |
-| `JsonTreeReader` | Read records from ExecuteSQLRecord output |
-| `JsonRecordSetWriter` | Write records with explicit Avro schema (logicalType for dates) |
-| `SnowflakeConnectionService` | Snowflake destination authentication |
+| Component | Type | Purpose |
+|-----------|------|---------|
+| `ExecuteSQLRecord` | Processor | Query Oracle via JDBC on CRON schedule |
+| `UpdateRecord` | Processor | Standardize date fields via RecordPath |
+| `QueryRecord` | Processor | Decode state codes + normalize phones via SQL |
+| `PutSnowpipeStreaming` | Processor | Write to Snowflake table |
+| `DBCPConnectionPool` | Controller Service | Oracle JDBC connection (ojdbc8 driver) |
+| `JsonTreeReader` | Controller Service | Read JSON records |
+| `JsonRecordSetWriter` | Controller Service | Write JSON records with explicit Avro schema |
+| `SnowflakeConnectionService` | Controller Service | Snowflake destination authentication |
 
 ### Prerequisites
 
 - [ ] Snowflake account with ACCOUNTADMIN or equivalent role
 - [ ] Oracle database accessible over the network (host, port, service name)
 - [ ] Oracle JDBC driver (`ojdbc8.jar`) downloaded from Oracle
-- [ ] Python 3.10+ installed (or willingness to install via `uv`)
 - [ ] Openflow enabled in your Snowflake account
 
 ---
 
 ## 2. Install Tooling
 
-Three tools are required: `snow` (Snowflake CLI), `python3`, and `nipyapi` (NiFi API client).
-
-### Install uv (Python Package Manager)
-
-```bash
-curl -LsSf https://astral.sh/uv/install.sh | sh
-```
-
-### Install Python (if not already installed)
-
-```bash
-uv python install 3.12
-```
+The only CLI tool needed is `snow` (Snowflake CLI) for running SQL commands. All flow
+authoring is done in the Openflow UI.
 
 ### Install Snowflake CLI
 
 ```bash
+# Install uv (Python package manager) if not already installed
+curl -LsSf https://astral.sh/uv/install.sh | sh
+
+# Install Snowflake CLI
 uv tool install snowflake-cli
-```
-
-### Install nipyapi
-
-```bash
-uv tool install "nipyapi[cli]>=1.2.0"
 ```
 
 ### Configure Snowflake Connection
@@ -131,12 +121,11 @@ Follow the prompts to enter your account identifier, username, and authenticatio
 
 ```bash
 snow --version
-nipyapi -V
-python3 --version
 ```
 
-All three should return version numbers. If `nipyapi` shows `Cannot find key: --profile`,
-upgrade with `uv tool install --force "nipyapi[cli]>=1.2.0"`.
+> **Note on nipyapi:** The JDBC driver upload (Section 7) requires a single CLI command
+> via `nipyapi`. If you need it, install with: `uv tool install "nipyapi[cli]>=1.2.0"`.
+> Everything else is done through the UI.
 
 ---
 
@@ -173,12 +162,6 @@ no CLI for these operations.
    - **Max nodes:** 1
 4. Click **Create**
 5. Wait for the runtime to reach **"Running"** status — this may take a few minutes
-
-### Step 4: Note the Runtime URL
-
-Once the runtime is running, note the runtime URL. You will need this for creating
-the nipyapi profile in Section 5. The URL is visible in the runtime details or can be
-derived from the integration metadata.
 
 ---
 
@@ -231,13 +214,7 @@ DESCRIBE INTEGRATION oracle_custom_flow_eai;
 
 ### Step 5: Grant USAGE to Runtime Role
 
-Find your runtime role (it will look like `RUNTIMEROLE_<service_name>`):
-
-```bash
-snow sql -c <CONNECTION> -q "SHOW GRANTS TO ROLE <runtime_role>;" --format json
-```
-
-Grant USAGE:
+Your runtime role will look like `RUNTIMEROLE_<service_name>`. Grant USAGE:
 
 ```sql
 GRANT USAGE ON INTEGRATION oracle_custom_flow_eai TO ROLE <runtime_role>;
@@ -256,73 +233,32 @@ No restart is required — the change takes effect immediately.
 
 ---
 
-## 5. Discover Infrastructure & Create Profile
+## 5. Open the NiFi Canvas
 
-### Step 1: Discover Deployments and Runtimes
+Once your runtime is running, open the NiFi canvas where you will build the flow.
 
-```bash
-snow sql -c <CONNECTION> -q "SHOW OPENFLOW DATA PLANE INTEGRATIONS;" --format json
-snow sql -c <CONNECTION> -q "SHOW OPENFLOW RUNTIME INTEGRATIONS;" --format json
-```
+1. In the **Openflow Control Plane**, find your runtime
+2. Click on the runtime name to open it
+3. The **NiFi canvas** opens in a new tab — this is your flow authoring workspace
 
-From the runtime integration output, note the `OAUTH_REDIRECT_URI`. The runtime URL
-is derived from it:
-
-- Extract the host (e.g., `of--myaccount.snowflakecomputing.app` for SPCS)
-- Extract the runtime key (path segment before `/login/oauth2/...`)
-- The NiFi API URL is: `https://<host>/<runtime-key>/nifi-api`
-
-### Step 2: Create a Personal Access Token (PAT)
-
-1. In **Snowsight**, click your profile icon (bottom-left)
-2. Go to **Personal Access Tokens**
-3. Click **"+ Generate Token"**
-4. Copy the token — you will need it in the next step
-
-### Step 3: Create nipyapi Profile
-
-Create the profile file if it does not exist:
-
-```bash
-mkdir -p ~/.nipyapi
-```
-
-Add your profile (replace placeholders):
-
-```bash
-cat >> ~/.nipyapi/profiles.yml << EOF
-oracle_etl:
-  nifi_url: "https://<host>/<runtime-key>/nifi-api"
-  nifi_bearer_token: "<YOUR_PAT>"
-EOF
-```
-
-> **Security:** Never echo your PAT to the console. Write it directly to the file.
-
-### Step 4: Verify Connectivity
-
-```bash
-nipyapi --profile oracle_etl system get_nifi_version_info
-```
-
-| Result | Action |
-|--------|--------|
-| Returns NiFi version | Profile is working — continue |
-| 401/403 error | PAT expired or invalid — regenerate |
-| Connection refused | Runtime may not be running — check Control Plane UI |
+You should see a blank canvas with:
+- A **Components Toolbar** at the top (icons for Processor, Input Port, Output Port,
+  Process Group, etc.)
+- An **Operate Palette** on the left
+- A **Navigate Palette** in the bottom-left corner
 
 ---
 
 ## 6. Snowflake Destination Setup
 
+Run these SQL commands to create the target table and role.
+
 ### Create Target Database, Schema, and Table
 
 ```sql
--- Create the destination database and schema
 CREATE DATABASE IF NOT EXISTS DEMO_DB;
 CREATE SCHEMA IF NOT EXISTS DEMO_DB.ETL;
 
--- Create the staging table matching the transformed output
 CREATE TABLE IF NOT EXISTS DEMO_DB.ETL.ORACLE_ORDERS_STAGING (
     CUSTOMER_ID       NUMBER,
     FIRST_NAME        VARCHAR(100),
@@ -348,10 +284,8 @@ CREATE TABLE IF NOT EXISTS DEMO_DB.ETL.ORACLE_ORDERS_STAGING (
 ### Create a Role for the Flow
 
 ```sql
--- Create a dedicated role
 CREATE ROLE IF NOT EXISTS OPENFLOW_CUSTOM_ROLE;
 
--- Grant required privileges
 GRANT USAGE ON DATABASE DEMO_DB TO ROLE OPENFLOW_CUSTOM_ROLE;
 GRANT USAGE ON SCHEMA DEMO_DB.ETL TO ROLE OPENFLOW_CUSTOM_ROLE;
 GRANT CREATE TABLE ON SCHEMA DEMO_DB.ETL TO ROLE OPENFLOW_CUSTOM_ROLE;
@@ -361,9 +295,8 @@ GRANT USAGE, OPERATE ON WAREHOUSE <YOUR_WAREHOUSE> TO ROLE OPENFLOW_CUSTOM_ROLE;
 
 ### Snowflake Authentication
 
-**SPCS deployments:** Authentication is automatic via session token. Set the Snowflake
-Authentication Strategy to `SNOWFLAKE_SESSION_TOKEN`. Leave Account Identifier, Username,
-and Private Key empty.
+**SPCS deployments:** Authentication is automatic via session token. You will configure
+the Snowflake Authentication Strategy as `SNOWFLAKE_SESSION_TOKEN` in Section 8.
 
 **BYOC deployments:** Use key-pair authentication:
 
@@ -377,56 +310,49 @@ and Private Key empty.
    ```sql
    ALTER USER <service_user> SET RSA_PUBLIC_KEY = '<public_key_content>';
    ```
-3. Upload the private key as a parameter asset (see Section 7 for the asset upload pattern)
+3. You will upload the private key as a parameter asset in Section 7
 
 ---
 
-## 7. Upload Oracle JDBC Driver
+## 7. Create Parameter Context & Upload JDBC Driver
 
-The Oracle JDBC driver (`ojdbc8.jar`) must be uploaded as a parameter asset so the
-`DBCPConnectionPool` controller service can reference it.
+Parameter contexts externalize configuration values so they can be changed without
+editing individual processors. You reference parameters with `#{parameter_name}` syntax.
 
-### Step 1: Create Parameter Context
+### Step 1: Create Parameter Context (UI)
 
-```python
-import nipyapi
-nipyapi.profiles.switch('oracle_etl')
+1. In the NiFi canvas, click the **hamburger menu** (≡) in the top-right corner
+2. Select **"Parameter Contexts"**
+3. Click the **"+"** button to create a new parameter context
+4. Name it: `Oracle Custom Flow Parameters`
+5. In the **Parameters** tab, click **"+"** to add each parameter:
 
-ctx = nipyapi.parameters.create_parameter_context(
-    name="Oracle Custom Flow Parameters",
-    parameters=[
-        {"name": "oracle.connection.url",
-         "value": "jdbc:oracle:thin:@//<YOUR_HOST>:1521/<YOUR_SERVICE>",
-         "description": "Oracle JDBC connection URL"},
-        {"name": "oracle.username",
-         "value": "<YOUR_USERNAME>",
-         "description": "Oracle database username"},
-        {"name": "oracle.password",
-         "sensitive": True,
-         "value": "<YOUR_PASSWORD>",
-         "description": "Oracle database password"},
-        {"name": "oracle.driver.class",
-         "value": "oracle.jdbc.OracleDriver",
-         "description": "JDBC driver class name"},
-        {"name": "sf.database",
-         "value": "DEMO_DB",
-         "description": "Snowflake destination database"},
-        {"name": "sf.schema",
-         "value": "ETL",
-         "description": "Snowflake destination schema"},
-        {"name": "sf.table",
-         "value": "ORACLE_ORDERS_STAGING",
-         "description": "Snowflake destination table"},
-        {"name": "sf.role",
-         "value": "OPENFLOW_CUSTOM_ROLE",
-         "description": "Snowflake role for writes"},
-    ]
-)
+| Name | Value | Sensitive? |
+|------|-------|------------|
+| `oracle.connection.url` | `jdbc:oracle:thin:@//<YOUR_HOST>:1521/<YOUR_SERVICE>` | No |
+| `oracle.username` | `<YOUR_USERNAME>` | No |
+| `oracle.password` | `<YOUR_PASSWORD>` | **Yes** |
+| `oracle.driver.class` | `oracle.jdbc.OracleDriver` | No |
+| `sf.database` | `DEMO_DB` | No |
+| `sf.schema` | `ETL` | No |
+| `sf.table` | `ORACLE_ORDERS_STAGING` | No |
+| `sf.role` | `OPENFLOW_CUSTOM_ROLE` | No |
 
-print(f"Parameter context created: {ctx.id}")
-```
+6. Click **Apply** to save
 
-### Step 2: Upload the JDBC Driver
+### Step 2: Upload the Oracle JDBC Driver
+
+The `ojdbc8.jar` file must be uploaded as an asset to the parameter context so the
+JDBC connection pool can reference it.
+
+> **Where to get ojdbc8.jar:** Download from
+> [Oracle's JDBC driver page](https://www.oracle.com/database/technologies/appdev/jdbc-downloads.html).
+> Use the version matching your Oracle database version (19c, 21c, or 23c).
+
+Upload the driver using the nipyapi CLI (this is the one step that requires CLI):
+
+First, find your parameter context ID. In the NiFi canvas hamburger menu > Parameter
+Contexts, note the ID shown for `Oracle Custom Flow Parameters`.
 
 ```bash
 nipyapi ci upload_asset \
@@ -437,55 +363,164 @@ nipyapi ci upload_asset \
 
 Replace `/path/to/ojdbc8.jar` with the actual path to your downloaded driver.
 
-> **Where to get ojdbc8.jar:** Download from
-> [Oracle's JDBC driver page](https://www.oracle.com/database/technologies/appdev/jdbc-downloads.html).
-> Use the version matching your Oracle database version (19c, 21c, or 23c).
-
 ### Step 3: Verify
 
-```bash
-nipyapi parameters list_assets "<parameter-context-id>"
-```
-
-Confirm the `ojdbc8.jar` asset appears in the list.
+In the Parameter Contexts dialog, click on `Oracle Custom Flow Parameters`. You should
+see `Oracle JDBC Driver` listed as a parameter with the asset icon.
 
 ---
 
-## 8. Build the Flow (Python Script)
+## 8. Build the Flow (UI Walkthrough)
 
-This script creates the complete flow programmatically using the nipyapi SDK. Run it
-after completing Sections 2-7.
+This section walks you through building the entire flow by dragging, connecting, and
+configuring components on the NiFi canvas.
 
-Save this as `build_oracle_to_snowflake_flow.py` and execute with
-`python3 build_oracle_to_snowflake_flow.py`.
+### 8a. Create a Process Group
 
-```python
-#!/usr/bin/env python3
-"""
-Build an Oracle-to-Snowflake custom flow in Openflow.
+1. From the **Components Toolbar** at the top of the canvas, drag the **Process Group**
+   icon (rectangle with arrows) onto the canvas
+2. In the dialog, enter the name: `Oracle to Snowflake - Nightly ETL`
+3. Click **Add**
+4. **Double-click** the process group to enter it — you are now inside the group's canvas
 
-Reads from Oracle via JDBC (6-table join), transforms dates/state codes/phone numbers,
-and writes to a Snowflake staging table on a nightly CRON schedule.
+### 8b. Assign the Parameter Context
 
-Prerequisites:
-  - nipyapi profile 'oracle_etl' configured and verified
-  - Parameter context 'Oracle Custom Flow Parameters' created with ojdbc8.jar asset
-  - Snowflake destination table and role created
-"""
+1. Right-click on the empty canvas background inside the process group
+2. Select **"Configure"** (or click the gear icon in the Operate palette)
+3. In the **General** tab, find **"Parameter Context"**
+4. Select `Oracle Custom Flow Parameters` from the dropdown
+5. Click **Apply**
 
-import nipyapi
-import nipyapi.nifi
-import nipyapi.layout as layout
+### 8c. Create Controller Services
 
-# ---------------------------------------------------------------------------
-# Configuration
-# ---------------------------------------------------------------------------
-PROFILE = "oracle_etl"
-FLOW_NAME = "Oracle to Snowflake - Nightly ETL"
-PARAM_CONTEXT_NAME = "Oracle Custom Flow Parameters"
+Right-click on the canvas background > **"Configure"** > go to the **"Controller Services"** tab.
 
-# The 6-table Oracle source query (dummy example)
-ORACLE_QUERY = """
+#### Controller Service 1: Oracle JDBC Connection Pool
+
+1. Click the **"+"** button
+2. In the filter box, type `DBCPConnectionPool`
+3. Select **DBCPConnectionPool** (not HikariCPConnectionPool) and click **Add**
+4. Click the **pencil icon** (Edit) on the new service
+5. In the **Settings** tab, set the name to: `Oracle JDBC Connection Pool`
+6. Go to the **Properties** tab and set:
+
+| Property | Value |
+|----------|-------|
+| Database Connection URL | `#{oracle.connection.url}` |
+| Database Driver Class Name | `#{oracle.driver.class}` |
+| Database User | `#{oracle.username}` |
+| Password | `#{oracle.password}` |
+| Database Driver Location(s) | `#{Oracle JDBC Driver}` |
+
+7. Click **Apply**
+
+#### Controller Service 2: JSON Reader
+
+1. Click **"+"**
+2. Search for `JsonTreeReader`, select it, click **Add**
+3. Click the pencil to edit, rename to `JSON Reader`
+4. Default properties are fine — click **Apply**
+
+#### Controller Service 3: JSON Writer (with Avro Schema)
+
+1. Click **"+"**
+2. Search for `JsonRecordSetWriter`, select it, click **Add**
+3. Click the pencil to edit, rename to `JSON Writer`
+4. Go to the **Properties** tab and set:
+
+| Property | Value |
+|----------|-------|
+| Schema Access Strategy | `Use 'Schema Text' Property` |
+| Schema Text | *(paste the Avro schema below)* |
+
+**Avro Schema** (paste this into the Schema Text field):
+
+```json
+{
+  "type": "record",
+  "name": "OracleOrdersStaging",
+  "fields": [
+    {"name": "CUSTOMER_ID", "type": ["null", "long"]},
+    {"name": "FIRST_NAME", "type": ["null", "string"]},
+    {"name": "LAST_NAME", "type": ["null", "string"]},
+    {"name": "PHONE_NUMBER", "type": ["null", "string"]},
+    {"name": "STATE_CODE", "type": ["null", "string"]},
+    {"name": "CITY", "type": ["null", "string"]},
+    {"name": "ZIP_CODE", "type": ["null", "string"]},
+    {"name": "ORDER_ID", "type": ["null", "long"]},
+    {"name": "ORDER_DATE", "type": ["null", {"type": "int", "logicalType": "date"}]},
+    {"name": "QUANTITY", "type": ["null", "long"]},
+    {"name": "UNIT_PRICE", "type": ["null", "double"]},
+    {"name": "PRODUCT_NAME", "type": ["null", "string"]},
+    {"name": "CATEGORY", "type": ["null", "string"]},
+    {"name": "PAYMENT_DATE", "type": ["null", {"type": "int", "logicalType": "date"}]},
+    {"name": "PAYMENT_AMOUNT", "type": ["null", "double"]},
+    {"name": "PAYMENT_METHOD", "type": ["null", "string"]},
+    {"name": "STATE_NAME", "type": ["null", "string"]},
+    {"name": "PHONE_FORMATTED", "type": ["null", "string"]}
+  ]
+}
+```
+
+> **Why an explicit Avro schema?** Without `logicalType: date` annotations, Snowflake
+> will create DATE columns as VARCHAR when the schema is inferred. The explicit schema
+> ensures `ORDER_DATE` and `PAYMENT_DATE` are typed correctly as Snowflake DATE columns.
+
+5. Click **Apply**
+
+#### Controller Service 4: Snowflake Connection
+
+1. Click **"+"**
+2. Search for `SnowflakeConnectionService`, select it, click **Add**
+3. Click the pencil to edit, rename to `Snowflake Connection`
+4. Go to the **Properties** tab and set:
+
+| Property | Value |
+|----------|-------|
+| Snowflake Authentication Strategy | `SNOWFLAKE_SESSION_TOKEN` *(SPCS)* or `KEY_PAIR` *(BYOC)* |
+| Destination Database | `#{sf.database}` |
+| Snowflake Role | `#{sf.role}` |
+
+> For **BYOC**: also set Account Identifier, Username, and Private Key (uploaded as
+> a parameter asset, similar to the JDBC driver).
+
+5. Click **Apply**
+
+#### Enable All Controller Services
+
+1. For each controller service, click the **lightning bolt** icon (Enable)
+2. In the Enable dialog, select **"Service and referencing components"**
+3. Click **Enable**
+4. Verify all four services show state **"Enabled"** (green checkmark)
+
+### 8d. Add Processor: Execute Oracle Query
+
+1. From the **Components Toolbar**, drag the **Processor** icon onto the canvas
+2. In the filter box, type `ExecuteSQLRecord`
+3. Select **ExecuteSQLRecord** and click **Add**
+4. Right-click the processor > **Configure**
+
+**Settings tab:**
+- Name: `Execute Oracle Query`
+
+**Scheduling tab:**
+- Scheduling Strategy: **CRON Driven**
+- CRON Schedule: `0 0 22 ? * MON-FRI`
+
+> This means: at second 0, minute 0, hour 22 (10 PM), any day of month, any month,
+> Monday through Friday. NiFi uses a 6-field CRON format (seconds included).
+
+**Properties tab:**
+
+| Property | Value |
+|----------|-------|
+| Database Connection Pooling Service | `Oracle JDBC Connection Pool` |
+| SQL select query | *(paste the Oracle query below)* |
+| Record Writer | `JSON Writer` |
+
+**Oracle Query** (paste into SQL select query):
+
+```sql
 SELECT
     c.CUSTOMER_ID,
     c.FIRST_NAME,
@@ -511,10 +546,75 @@ FROM SALES.CUSTOMERS c
         AND a.ADDRESS_TYPE = 'BILLING'
     JOIN SALES.PAYMENTS pay ON o.ORDER_ID = pay.ORDER_ID
 WHERE o.ORDER_DATE >= TRUNC(SYSDATE) - 1
-""".strip()
+```
 
-# State decode + phone normalization SQL for QueryRecord (Apache Calcite dialect)
-TRANSFORM_SQL = """
+> This dummy query joins 6 tables: CUSTOMERS, ORDERS, ORDER_ITEMS, PRODUCTS, ADDRESSES,
+> and PAYMENTS. The WHERE clause limits to orders from the previous day, appropriate for
+> a nightly incremental load. Replace with your actual query.
+
+**Relationships tab (Settings tab):**
+- Check **"failure"** under Auto-Terminated Relationships
+
+Click **Apply**.
+
+### 8e. Add Processor: Standardize Dates
+
+1. Drag another **Processor** onto the canvas, below the first one
+2. Search for `UpdateRecord`, select it, click **Add**
+3. Right-click > **Configure**
+
+**Settings tab:**
+- Name: `Standardize Dates`
+- Auto-Terminated Relationships: check **"failure"**
+
+**Properties tab:**
+
+| Property | Value |
+|----------|-------|
+| Record Reader | `JSON Reader` |
+| Record Writer | `JSON Writer` |
+| Replacement Value Strategy | `Record Path Value` |
+
+Now add the date transformation rules as **custom properties**:
+
+4. Click the **"+"** button in the Properties tab to add a new property
+5. Property Name: `/ORDER_DATE`
+6. Property Value: `format(toDate(/ORDER_DATE, "dd-MMM-yy"), 'yyyy-MM-dd')`
+7. Click **OK**
+8. Click **"+"** again:
+   - Property Name: `/PAYMENT_DATE`
+   - Property Value: `format(toDate(/PAYMENT_DATE, "dd-MMM-yy"), 'yyyy-MM-dd')`
+9. Click **OK**, then **Apply**
+
+> **What this does:** For each record, `toDate()` parses the Oracle date string
+> (e.g., `"15-Jan-25"`) using the `dd-MMM-yy` format, and `format()` outputs it
+> as `yyyy-MM-dd` (e.g., `"2025-01-15"`). Adjust the input format if your Oracle
+> dates use a different pattern.
+
+### 8f. Add Processor: Decode State & Format Phone
+
+1. Drag another **Processor** onto the canvas, below "Standardize Dates"
+2. Search for `QueryRecord`, select it, click **Add**
+3. Right-click > **Configure**
+
+**Settings tab:**
+- Name: `Decode State & Format Phone`
+- Auto-Terminated Relationships: check **"failure"** and **"original"**
+
+**Properties tab:**
+
+| Property | Value |
+|----------|-------|
+| Record Reader | `JSON Reader` |
+| Record Writer | `JSON Writer` |
+
+Now add the transform SQL as a custom property:
+
+4. Click the **"+"** button to add a new property
+5. Property Name: `transformed`
+6. Property Value: *(paste the SQL below)*
+
+```sql
 SELECT
     CUSTOMER_ID,
     FIRST_NAME,
@@ -544,407 +644,120 @@ SELECT
         || SUBSTRING(REGEXP_REPLACE(PHONE_NUMBER, '[^0-9]', ''), 7, 4)
         AS PHONE_FORMATTED
 FROM FLOWFILE
-""".strip()
-
-# Avro schema for the writer — ensures date fields get logicalType: date in Snowflake
-AVRO_SCHEMA = """{
-  "type": "record",
-  "name": "OracleOrdersStaging",
-  "fields": [
-    {"name": "CUSTOMER_ID", "type": ["null", "long"]},
-    {"name": "FIRST_NAME", "type": ["null", "string"]},
-    {"name": "LAST_NAME", "type": ["null", "string"]},
-    {"name": "PHONE_NUMBER", "type": ["null", "string"]},
-    {"name": "STATE_CODE", "type": ["null", "string"]},
-    {"name": "CITY", "type": ["null", "string"]},
-    {"name": "ZIP_CODE", "type": ["null", "string"]},
-    {"name": "ORDER_ID", "type": ["null", "long"]},
-    {"name": "ORDER_DATE", "type": ["null", {"type": "int", "logicalType": "date"}]},
-    {"name": "QUANTITY", "type": ["null", "long"]},
-    {"name": "UNIT_PRICE", "type": ["null", "double"]},
-    {"name": "PRODUCT_NAME", "type": ["null", "string"]},
-    {"name": "CATEGORY", "type": ["null", "string"]},
-    {"name": "PAYMENT_DATE", "type": ["null", {"type": "int", "logicalType": "date"}]},
-    {"name": "PAYMENT_AMOUNT", "type": ["null", "double"]},
-    {"name": "PAYMENT_METHOD", "type": ["null", "string"]},
-    {"name": "STATE_NAME", "type": ["null", "string"]},
-    {"name": "PHONE_FORMATTED", "type": ["null", "string"]}
-  ]
-}"""
-
-# ---------------------------------------------------------------------------
-# Connect
-# ---------------------------------------------------------------------------
-print(f"Switching to profile: {PROFILE}")
-nipyapi.profiles.switch(PROFILE)
-
-# ---------------------------------------------------------------------------
-# Step 1: Create Process Group
-# ---------------------------------------------------------------------------
-print(f"\n--- Creating process group: {FLOW_NAME} ---")
-pg = nipyapi.canvas.create_process_group(
-    parent_pg="root",
-    new_pg_name=FLOW_NAME,
-    location=layout.suggest_pg_position("root")
-)
-print(f"Process group created: {pg.id}")
-
-# ---------------------------------------------------------------------------
-# Step 2: Bind Parameter Context
-# ---------------------------------------------------------------------------
-print("\n--- Binding parameter context ---")
-# Find the parameter context by name
-all_contexts = nipyapi.parameters.list_all_parameter_contexts()
-param_ctx = next(
-    (c for c in all_contexts if c.component.name == PARAM_CONTEXT_NAME),
-    None
-)
-if param_ctx is None:
-    raise RuntimeError(
-        f"Parameter context '{PARAM_CONTEXT_NAME}' not found. "
-        "Create it first (see Section 7 of the quickstart)."
-    )
-
-nipyapi.parameters.assign_context_to_process_group(pg, param_ctx.id)
-print(f"Bound parameter context: {param_ctx.component.name}")
-
-# ---------------------------------------------------------------------------
-# Step 3: Create Controller Services
-# ---------------------------------------------------------------------------
-print("\n--- Creating controller services ---")
-
-# 3a. DBCPConnectionPool (Oracle JDBC)
-dbcp_type = nipyapi.canvas.get_controller_type('DBCPConnectionPool')
-if isinstance(dbcp_type, list):
-    dbcp_type = next(
-        t for t in dbcp_type
-        if 'DBCPConnectionPool' in t.type and 'HikariCP' not in t.type
-    )
-dbcp = nipyapi.canvas.create_controller(pg, dbcp_type, "Oracle JDBC Connection Pool")
-
-dbcp_config = nipyapi.canvas.prepare_controller_config(dbcp, {
-    'Database Connection URL': '#{oracle.connection.url}',
-    'Database Driver Class Name': '#{oracle.driver.class}',
-    'Database User': '#{oracle.username}',
-    'Password': '#{oracle.password}',
-    'database-driver-locations': '#{Oracle JDBC Driver}',
-})
-nipyapi.canvas.update_controller(dbcp, update=dbcp_config, auto_disable=True)
-print(f"  Created: Oracle JDBC Connection Pool ({dbcp.id})")
-
-# 3b. JsonTreeReader
-reader_type = nipyapi.canvas.get_controller_type('JsonTreeReader')
-if isinstance(reader_type, list):
-    reader_type = next(t for t in reader_type if t.type.endswith('JsonTreeReader'))
-reader = nipyapi.canvas.create_controller(pg, reader_type, "JSON Reader")
-print(f"  Created: JSON Reader ({reader.id})")
-
-# 3c. JsonRecordSetWriter (with explicit Avro schema for date logicalTypes)
-writer_type = nipyapi.canvas.get_controller_type('JsonRecordSetWriter')
-if isinstance(writer_type, list):
-    writer_type = next(t for t in writer_type if t.type.endswith('JsonRecordSetWriter'))
-writer = nipyapi.canvas.create_controller(pg, writer_type, "JSON Writer")
-
-writer_config = nipyapi.canvas.prepare_controller_config(writer, {
-    'Schema Access Strategy': 'schema-text-property',
-    'schema-text': AVRO_SCHEMA,
-})
-nipyapi.canvas.update_controller(writer, update=writer_config, auto_disable=True)
-print(f"  Created: JSON Writer ({writer.id})")
-
-# 3d. SnowflakeConnectionService
-sf_type = nipyapi.canvas.get_controller_type('SnowflakeConnectionService')
-if isinstance(sf_type, list):
-    sf_type = next(t for t in sf_type if 'SnowflakeConnectionService' in t.type)
-sf_conn = nipyapi.canvas.create_controller(pg, sf_type, "Snowflake Connection")
-
-# Determine auth strategy based on deployment type (SPCS = session token, BYOC = key pair)
-# Default to SNOWFLAKE_SESSION_TOKEN for SPCS deployments
-sf_config = nipyapi.canvas.prepare_controller_config(sf_conn, {
-    'Snowflake Authentication Strategy': 'SNOWFLAKE_SESSION_TOKEN',
-    'Destination Database': '#{sf.database}',
-    'Snowflake Role': '#{sf.role}',
-})
-nipyapi.canvas.update_controller(sf_conn, update=sf_config, auto_disable=True)
-print(f"  Created: Snowflake Connection ({sf_conn.id})")
-
-# ---------------------------------------------------------------------------
-# Step 4: Create Processors
-# ---------------------------------------------------------------------------
-print("\n--- Creating processors ---")
-
-# 4a. ExecuteSQLRecord — source processor with CRON schedule
-exec_sql_type = nipyapi.canvas.get_processor_type('ExecuteSQLRecord')
-if isinstance(exec_sql_type, list):
-    exec_sql_type = next(
-        t for t in exec_sql_type
-        if t.type.endswith('ExecuteSQLRecord')
-    )
-exec_sql = nipyapi.canvas.create_processor(
-    pg, exec_sql_type, layout.new_flow(), "Execute Oracle Query",
-    config=nipyapi.nifi.ProcessorConfigDTO(
-        scheduling_strategy='CRON_DRIVEN',
-        scheduling_period='0 0 22 ? * MON-FRI',  # 10 PM UTC, weeknights
-    )
-)
-
-exec_sql_config = nipyapi.canvas.prepare_processor_config(exec_sql, {
-    'Database Connection Pooling Service': dbcp.id,
-    'SQL select query': ORACLE_QUERY,
-    'Record Writer': writer.id,
-})
-nipyapi.canvas.update_processor(exec_sql, update=exec_sql_config, auto_stop=True)
-print(f"  Created: Execute Oracle Query ({exec_sql.id})")
-print(f"           Schedule: CRON 0 0 22 ? * MON-FRI (10 PM UTC weeknights)")
-
-# 4b. UpdateRecord — date standardization
-update_rec_type = nipyapi.canvas.get_processor_type('UpdateRecord')
-if isinstance(update_rec_type, list):
-    update_rec_type = next(
-        t for t in update_rec_type
-        if t.type.endswith('UpdateRecord')
-    )
-update_rec = nipyapi.canvas.create_processor(
-    pg, update_rec_type, layout.below(exec_sql), "Standardize Dates"
-)
-
-update_rec_config = nipyapi.canvas.prepare_processor_config(update_rec, {
-    'Record Reader': reader.id,
-    'Record Writer': writer.id,
-    'Replacement Value Strategy': 'Record Path Value',
-})
-nipyapi.canvas.update_processor(update_rec, update=update_rec_config, auto_stop=True)
-
-# Set RecordPath expressions for date fields (dynamic properties)
-date_config = nipyapi.canvas.prepare_processor_config(update_rec, {
-    '/ORDER_DATE': "format(toDate(/ORDER_DATE, \"dd-MMM-yy\"), 'yyyy-MM-dd')",
-    '/PAYMENT_DATE': "format(toDate(/PAYMENT_DATE, \"dd-MMM-yy\"), 'yyyy-MM-dd')",
-}, allow_dynamic=True)
-nipyapi.canvas.update_processor(update_rec, update=date_config, auto_stop=True)
-print(f"  Created: Standardize Dates ({update_rec.id})")
-print(f"           Transforms: ORDER_DATE, PAYMENT_DATE → yyyy-MM-dd")
-
-# 4c. QueryRecord — state decode + phone normalization
-query_rec_type = nipyapi.canvas.get_processor_type('QueryRecord')
-if isinstance(query_rec_type, list):
-    query_rec_type = next(
-        t for t in query_rec_type
-        if t.type.endswith('QueryRecord')
-    )
-query_rec = nipyapi.canvas.create_processor(
-    pg, query_rec_type, layout.below(update_rec), "Decode State & Format Phone"
-)
-
-query_rec_config = nipyapi.canvas.prepare_processor_config(query_rec, {
-    'Record Reader': reader.id,
-    'Record Writer': writer.id,
-})
-nipyapi.canvas.update_processor(query_rec, update=query_rec_config, auto_stop=True)
-
-# Add the transform SQL as a dynamic property named 'transformed'
-transform_config = nipyapi.canvas.prepare_processor_config(query_rec, {
-    'transformed': TRANSFORM_SQL,
-}, allow_dynamic=True)
-nipyapi.canvas.update_processor(query_rec, update=transform_config, auto_stop=True)
-print(f"  Created: Decode State & Format Phone ({query_rec.id})")
-print(f"           Transforms: STATE_CODE → STATE_NAME, PHONE_NUMBER → PHONE_FORMATTED")
-
-# 4d. PutSnowpipeStreaming — Snowflake sink
-put_sf_type = nipyapi.canvas.get_processor_type('PutSnowpipeStreaming')
-if isinstance(put_sf_type, list):
-    put_sf_type = next(
-        t for t in put_sf_type
-        if 'PutSnowpipeStreaming' in t.type
-    )
-put_sf = nipyapi.canvas.create_processor(
-    pg, put_sf_type, layout.below(query_rec), "Write to Snowflake"
-)
-
-put_sf_config = nipyapi.canvas.prepare_processor_config(put_sf, {
-    'Snowflake Connection Service': sf_conn.id,
-    'Database': '#{sf.database}',
-    'Schema': '#{sf.schema}',
-    'Table': '#{sf.table}',
-    'Record Reader': reader.id,
-})
-nipyapi.canvas.update_processor(put_sf, update=put_sf_config, auto_stop=True)
-print(f"  Created: Write to Snowflake ({put_sf.id})")
-
-# ---------------------------------------------------------------------------
-# Step 5: Create Connections
-# ---------------------------------------------------------------------------
-print("\n--- Creating connections ---")
-
-# ExecuteSQLRecord → UpdateRecord (Standardize Dates)
-nipyapi.canvas.create_connection(exec_sql, update_rec, ['success'])
-print("  Execute Oracle Query --[success]--> Standardize Dates")
-
-# UpdateRecord → QueryRecord (Decode State & Format Phone)
-nipyapi.canvas.create_connection(update_rec, query_rec, ['success'])
-print("  Standardize Dates --[success]--> Decode State & Format Phone")
-
-# QueryRecord → PutSnowpipeStreaming (Write to Snowflake)
-# QueryRecord outputs to a relationship named after the dynamic property ('transformed')
-nipyapi.canvas.create_connection(query_rec, put_sf, ['transformed'])
-print("  Decode State & Format Phone --[transformed]--> Write to Snowflake")
-
-# ---------------------------------------------------------------------------
-# Step 6: Auto-terminate unused relationships
-# ---------------------------------------------------------------------------
-print("\n--- Auto-terminating unused relationships ---")
-
-# ExecuteSQLRecord: auto-terminate 'failure'
-exec_sql = nipyapi.canvas.get_processor(exec_sql.id, identifier_type='id')
-config = nipyapi.nifi.ProcessorConfigDTO(
-    auto_terminated_relationships=['failure']
-)
-nipyapi.canvas.update_processor(exec_sql, update=config, auto_stop=True)
-
-# UpdateRecord: auto-terminate 'failure'
-update_rec = nipyapi.canvas.get_processor(update_rec.id, identifier_type='id')
-config = nipyapi.nifi.ProcessorConfigDTO(
-    auto_terminated_relationships=['failure']
-)
-nipyapi.canvas.update_processor(update_rec, update=config, auto_stop=True)
-
-# QueryRecord: auto-terminate 'failure' and 'original'
-query_rec = nipyapi.canvas.get_processor(query_rec.id, identifier_type='id')
-config = nipyapi.nifi.ProcessorConfigDTO(
-    auto_terminated_relationships=['failure', 'original']
-)
-nipyapi.canvas.update_processor(query_rec, update=config, auto_stop=True)
-
-# PutSnowpipeStreaming: auto-terminate 'success' and 'failure'
-put_sf = nipyapi.canvas.get_processor(put_sf.id, identifier_type='id')
-config = nipyapi.nifi.ProcessorConfigDTO(
-    auto_terminated_relationships=['success', 'failure']
-)
-nipyapi.canvas.update_processor(put_sf, update=config, auto_stop=True)
-
-print("  Auto-terminated: failure on all processors, original on QueryRecord")
-
-# ---------------------------------------------------------------------------
-# Done
-# ---------------------------------------------------------------------------
-print("\n" + "=" * 60)
-print(f"Flow '{FLOW_NAME}' created successfully!")
-print(f"Process Group ID: {pg.id}")
-print("=" * 60)
-print("\nNext steps:")
-print("  1. Verify config:  nipyapi ci verify_config --process_group_id " + pg.id)
-print("  2. Enable controllers: nipyapi canvas schedule_all_controllers " + pg.id + " True")
-print("  3. Test with RUN_ONCE on 'Execute Oracle Query'")
-print("  4. Start full flow: nipyapi ci start_flow --process_group_id " + pg.id)
-print("  5. Export flow:    nipyapi ci export_flow_definition --process_group_id "
-      + pg.id + " --file_path oracle_to_snowflake_flow.json")
 ```
 
-### Key Design Decisions
+7. Click **OK**, then **Apply**
 
-**Why `QueryRecord` instead of chained `UpdateRecord` for state decode + phone?**
+> **How QueryRecord works:** It runs SQL (Apache Calcite dialect) against the in-memory
+> record set. The keyword `FLOWFILE` is the implicit table name. Each dynamic property
+> (here named `transformed`) becomes an output relationship carrying the query results.
+> The `CASE` statement decodes state codes to full names, and the phone normalization
+> strips non-digits and reformats as `(XXX) XXX-XXXX`.
 
-`QueryRecord` uses SQL (Apache Calcite dialect) against the in-memory record set. This
-is more readable and scalable for CASE statements and string manipulation than nesting
-multiple RecordPath `replaceRegex()` calls. The `FLOWFILE` keyword is the implicit table
-name.
+### 8g. Add Processor: Write to Snowflake
 
-**Why an explicit Avro schema on the writer?**
+1. Drag another **Processor** onto the canvas, below "Decode State & Format Phone"
+2. Search for `PutSnowpipeStreaming`, select it, click **Add**
+3. Right-click > **Configure**
 
-Without `logicalType: date` annotations, Snowflake will create DATE columns as VARCHAR
-when the schema is inferred. The explicit schema ensures `ORDER_DATE` and `PAYMENT_DATE`
-are typed correctly as Snowflake DATE columns.
+**Settings tab:**
+- Name: `Write to Snowflake`
+- Auto-Terminated Relationships: check **"success"** and **"failure"**
 
-**Why CRON instead of Timer?**
+**Properties tab:**
 
-CRON scheduling (`0 0 22 ? * MON-FRI`) ensures the query runs exactly once at 10 PM UTC
-on weeknights. Timer-driven scheduling would run continuously at an interval, which is
-not appropriate for a nightly batch job.
+| Property | Value |
+|----------|-------|
+| Snowflake Connection Service | `Snowflake Connection` |
+| Database | `#{sf.database}` |
+| Schema | `#{sf.schema}` |
+| Table | `#{sf.table}` |
+| Record Reader | `JSON Reader` |
 
-### Customizing the Query
+Click **Apply**.
 
-Replace the `ORACLE_QUERY` variable with your actual Oracle query. The dummy query joins:
+### 8h. Draw Connections
 
-| Table | Alias | Purpose |
-|-------|-------|---------|
-| `SALES.CUSTOMERS` | `c` | Customer name and phone |
-| `SALES.ORDERS` | `o` | Order header with date |
-| `SALES.ORDER_ITEMS` | `oi` | Line items with quantity/price |
-| `SALES.PRODUCTS` | `p` | Product name and category |
-| `SALES.ADDRESSES` | `a` | Billing address with state code |
-| `SALES.PAYMENTS` | `pay` | Payment details |
+Now connect the processors in sequence by hovering over the source processor until you
+see the connection arrow icon, then dragging it to the destination processor.
 
-The `WHERE o.ORDER_DATE >= TRUNC(SYSDATE) - 1` clause limits to orders from the
-previous day, appropriate for a nightly incremental load.
+**Connection 1: Execute Oracle Query → Standardize Dates**
+
+1. Hover over **Execute Oracle Query** until you see the arrow icon
+2. Click and drag the arrow to **Standardize Dates**
+3. In the connection dialog, check the **"success"** relationship
+4. Click **Add**
+
+**Connection 2: Standardize Dates → Decode State & Format Phone**
+
+1. Hover over **Standardize Dates**, drag to **Decode State & Format Phone**
+2. Check **"success"**
+3. Click **Add**
+
+**Connection 3: Decode State & Format Phone → Write to Snowflake**
+
+1. Hover over **Decode State & Format Phone**, drag to **Write to Snowflake**
+2. Check **"transformed"** (this is the dynamic property name from Step 8f)
+3. Click **Add**
+
+Your canvas should now show four processors connected in a vertical chain:
+
+```
+Execute Oracle Query
+        │ success
+        ▼
+Standardize Dates
+        │ success
+        ▼
+Decode State & Format Phone
+        │ transformed
+        ▼
+Write to Snowflake
+```
+
+All processors should now show a **stop icon** (red square) instead of a warning
+triangle, indicating they are valid and ready to run.
 
 ---
 
-## 9. Verify & Start
+## 9. Test & Start
 
-### Step 1: Verify Configuration
+### Step 1: Test Processor by Processor
 
-```bash
-nipyapi ci verify_config --process_group_id "<pg-id>"
-```
+Test each processor individually before starting the full flow.
 
-All components should report `SUCCESSFUL`. Common failures:
+**Test the source processor:**
 
-| Failure | Resolution |
-|---------|------------|
-| "Property X is required" | Missing parameter value — check parameter context |
-| "Asset not found" | ojdbc8.jar not uploaded — see Section 7 |
-| "Controller Service is disabled" | Enable controllers first (Step 2) |
+1. Right-click **Execute Oracle Query** > **Start**
+2. Wait a few seconds for it to execute once
+3. Right-click **Execute Oracle Query** > **Stop**
+4. Check the connection queue between "Execute Oracle Query" and "Standardize Dates" —
+   you should see FlowFiles queued (hover over the connection to see the count)
+5. If there are errors, check the **bulletin icon** (red triangle) on the processor —
+   hover over it to read the error message
 
-### Step 2: Enable Controller Services
+**Test the date transform:**
 
-```bash
-nipyapi canvas schedule_all_controllers "<pg-id>" True
-```
+1. Right-click **Standardize Dates** > **Start**
+2. Wait for FlowFiles to process (queue count moves from first connection to second)
+3. Right-click **Standardize Dates** > **Stop**
 
-Verify they enabled:
+**Inspect the data (optional):**
 
-```bash
-nipyapi canvas list_all_controllers --pg_id "<pg-id>"
-```
+1. Right-click the connection between "Standardize Dates" and "Decode State & Format Phone"
+2. Select **"List queue"**
+3. Click the **eye icon** on a FlowFile to view its content
+4. Verify that `ORDER_DATE` and `PAYMENT_DATE` are in `yyyy-MM-dd` format
 
-All controllers should show state `ENABLED`.
+**Test the state/phone transform:**
 
-### Step 3: Test with RUN_ONCE
+1. Right-click **Decode State & Format Phone** > **Start**, wait, then **Stop**
+2. Inspect the queue to verify `STATE_NAME` and `PHONE_FORMATTED` fields exist
 
-Before starting the full CRON schedule, test the flow by running each processor once:
+**Test the Snowflake write:**
 
-```python
-import nipyapi
-nipyapi.profiles.switch('oracle_etl')
-
-# Run the source processor once (generates one batch of records)
-exec_sql = nipyapi.canvas.get_processor("Execute Oracle Query")
-nipyapi.canvas.schedule_processor(exec_sql, "RUN_ONCE")
-
-# Check for errors
-import time
-time.sleep(5)
-bulletins = nipyapi.bulletins.get_bulletin_board(pg_id="<pg-id>")
-for b in bulletins:
-    print(f"[{b.level}] {b.source_name}: {b.message}")
-```
-
-If no errors, run the next processors in sequence:
-
-```python
-# Run UpdateRecord
-update_rec = nipyapi.canvas.get_processor("Standardize Dates")
-nipyapi.canvas.schedule_processor(update_rec, "RUN_ONCE")
-
-# Run QueryRecord
-query_rec = nipyapi.canvas.get_processor("Decode State & Format Phone")
-nipyapi.canvas.schedule_processor(query_rec, "RUN_ONCE")
-
-# Run PutSnowpipeStreaming
-put_sf = nipyapi.canvas.get_processor("Write to Snowflake")
-nipyapi.canvas.schedule_processor(put_sf, "RUN_ONCE")
-```
-
-### Step 4: Verify Data in Snowflake
+1. Right-click **Write to Snowflake** > **Start**, wait, then **Stop**
+2. Verify data in Snowflake:
 
 ```sql
 SELECT * FROM DEMO_DB.ETL.ORACLE_ORDERS_STAGING LIMIT 10;
@@ -955,73 +768,83 @@ Check that:
 - `STATE_NAME` shows full names (e.g., "Illinois" instead of "IL")
 - `PHONE_FORMATTED` shows `(XXX) XXX-XXXX` format
 
-### Step 5: Start the Full Flow
+### Step 2: Start the Full Flow
 
-```bash
-nipyapi ci start_flow --process_group_id "<pg-id>"
-```
+Once testing passes:
 
-### Step 6: Verify Status
+1. Navigate up to the **parent canvas** (click the breadcrumb at the bottom of the screen)
+2. Right-click the **process group** `Oracle to Snowflake - Nightly ETL`
+3. Select **Start**
 
-```bash
-nipyapi ci get_status --process_group_id "<pg-id>"
-```
+All processors inside the group will start. The `ExecuteSQLRecord` processor will wait
+for the next CRON trigger (10 PM UTC on a weeknight) before executing.
 
-Healthy indicators:
-- `running_processors` > 0
-- `invalid_processors` = 0
-- `bulletin_errors` = 0
+### Step 3: Monitor
 
-The flow will now run automatically at 10 PM UTC every weeknight.
+- **Bulletin board:** Hamburger menu (≡) > **"Bulletin Board"** to see errors/warnings
+- **Processor stats:** Hover over any processor to see throughput, FlowFiles in/out,
+  and error counts
+- **Queue depth:** Hover over connections to see queued FlowFile counts — a healthy flow
+  should have zero queued between runs
 
 ---
 
-## 10. Export as Importable Flow
-
-You can export this flow as a JSON file and import it into another Openflow environment.
+## 10. Export & Import the Flow
 
 ### Export
 
-```bash
-nipyapi --profile oracle_etl ci export_flow_definition \
-  --process_group_id "<pg-id>" \
-  --file_path oracle_to_snowflake_flow.json
-```
+1. Navigate to the **parent canvas** (so you can see the process group)
+2. Right-click the process group **Oracle to Snowflake - Nightly ETL**
+3. Select **"Download flow definition"**
+   - Choose **"with external services"** if your controller services reference anything
+     outside the process group
+   - Choose **"without external services"** if everything is self-contained (this is the
+     typical case)
+4. A JSON file is downloaded to your computer
 
-### What is Included
+### What is Included in the Export
 
 | Included | Not Included |
 |----------|-------------|
 | Processor definitions and properties | Parameter context **values** |
 | Controller service definitions | Sensitive parameter values (passwords, keys) |
 | Connections and relationships | Binary assets (ojdbc8.jar) |
-| Scheduling configuration | Parameter context **definitions** (only name reference) |
+| Scheduling configuration (CRON) | Parameter context **definitions** (only name reference) |
 | Auto-terminated relationships | |
 
 ### Import into Another Environment
 
-```bash
-nipyapi --profile <target-profile> ci import_flow_definition \
-  --file_path oracle_to_snowflake_flow.json
-```
+1. In the target NiFi canvas, drag the **Process Group** icon from the toolbar
+2. In the "Create Process Group" dialog, click the **upload icon** (looks like two
+   boxes with an up-arrow) to the right of the Name field
+3. In the file chooser, select the downloaded JSON file
+4. The name will auto-populate from the file — modify if desired
+5. Click **Add**
 
 ### Post-Import Checklist
 
-After importing, you must configure the environment-specific items:
+After importing, configure the environment-specific items:
 
-- [ ] **Create parameter context** named `"Oracle Custom Flow Parameters"` with all
+- [ ] **Create parameter context** named `Oracle Custom Flow Parameters` with all
       required parameters (see Section 7, Step 1)
 - [ ] **Upload ojdbc8.jar** as an asset to the parameter context (see Section 7, Step 2)
 - [ ] **Set sensitive values** (Oracle password, Snowflake private key if BYOC)
-- [ ] **Bind parameter context** to the imported process group
-- [ ] **Verify configuration:** `nipyapi ci verify_config --process_group_id "<pg-id>"`
-- [ ] **Enable controllers:** `nipyapi canvas schedule_all_controllers "<pg-id>" True`
-- [ ] **Test with RUN_ONCE** before starting the CRON schedule
-- [ ] **Start flow:** `nipyapi ci start_flow --process_group_id "<pg-id>"`
+- [ ] **Assign parameter context** to the imported process group (Section 8b)
+- [ ] **Enable all controller services** (Section 8c)
+- [ ] **Test processor by processor** before starting the full CRON schedule (Section 9)
 
 ---
 
 ## 11. Troubleshooting
+
+### Reading Error Messages
+
+- **Bulletin icons:** A red triangle on a processor indicates an error. Hover over it
+  to read the message.
+- **Bulletin board:** Hamburger menu (≡) > **"Bulletin Board"** shows all recent
+  errors and warnings across the flow.
+- **Queue inspection:** Right-click a connection > **"List queue"** > click the eye
+  icon on a FlowFile to view its content and attributes.
 
 ### Oracle Connection Errors
 
@@ -1038,7 +861,7 @@ After importing, you must configure the environment-specific items:
 | Error | Cause | Resolution |
 |-------|-------|------------|
 | FlowFiles routing to `failure` on UpdateRecord | Date format mismatch | Adjust the `toDate()` format pattern to match your Oracle date format. Common: `"dd-MMM-yy"`, `"yyyy-MM-dd HH:mm:ss"`, `"MM/dd/yyyy"` |
-| Dates show as VARCHAR in Snowflake | Missing logicalType in Avro schema | Verify the writer uses the explicit schema with `"logicalType": "date"` |
+| Dates show as VARCHAR in Snowflake | Missing logicalType in Avro schema | Verify the JSON Writer uses the explicit schema with `"logicalType": "date"` (Section 8c) |
 
 ### Snowflake Write Errors
 
@@ -1048,53 +871,34 @@ After importing, you must configure the environment-specific items:
 | `Table does not exist` | Table not created | Run the CREATE TABLE from Section 6 |
 | `Authentication failed` | Wrong auth strategy | SPCS: use `SNOWFLAKE_SESSION_TOKEN`; BYOC: use `KEY_PAIR` |
 
-### General Debugging
+### QueryRecord Errors
 
-**Check bulletins for error messages:**
+| Error | Cause | Resolution |
+|-------|-------|------------|
+| `Column 'X' not found` | Upstream field name mismatch | Check that UpdateRecord output includes the expected column names |
+| All FlowFiles route to `original` | SQL query returned no rows | Check your `transformed` SQL — the property name must match the output relationship name |
 
-```bash
-nipyapi --profile oracle_etl bulletins get_bulletin_board --pg_id "<pg-id>"
-```
+### General Tips
 
-**Inspect queued FlowFiles between processors:**
-
-```python
-import nipyapi
-nipyapi.profiles.switch('oracle_etl')
-
-# List connections in the process group
-connections = nipyapi.canvas.list_all_connections("<pg-id>")
-for c in connections:
-    print(f"{c.component.source.name} → {c.component.destination.name}: "
-          f"{c.status.aggregate_snapshot.flow_files_queued} queued")
-
-# Peek at FlowFile content in a specific connection
-flowfiles = nipyapi.canvas.peek_flowfiles(connections[0], limit=1)
-if flowfiles:
-    content = nipyapi.canvas.get_flowfile_content(connections[0], flowfiles[0].uuid)
-    print(content[:500])
-```
-
-**Use funnels for debugging during development:**
-
-Instead of auto-terminating the `failure` relationship, connect it to a Funnel so you
-can inspect failed FlowFiles:
-
-```python
-funnel = nipyapi.canvas.create_funnel("<pg-id>", position=layout.right_of(processor))
-nipyapi.canvas.create_connection(processor, funnel, ['failure'])
-```
+- **FlowFiles stuck in queue:** The downstream processor may be stopped or invalid.
+  Check for warning triangles and start the processor.
+- **Processor shows warning triangle:** Right-click > Configure and look for red
+  validation errors on properties.
+- **CRON not firing:** Verify the CRON expression is `0 0 22 ? * MON-FRI` (6 fields,
+  seconds included). Check that the processor is started and the current time matches
+  the schedule.
 
 ---
 
 ## Summary
 
-You have built a complete Oracle-to-Snowflake custom flow in Openflow that:
+You have built a complete Oracle-to-Snowflake custom flow in Openflow using the NiFi
+canvas UI:
 
-1. Connects to Oracle via JDBC using the ojdbc8 driver
-2. Executes a 6-table join query on a nightly CRON schedule (10 PM UTC weeknights)
-3. Standardizes date fields to ISO format (`yyyy-MM-dd`)
-4. Decodes state codes (IL → Illinois, TX → Texas, OH → Ohio, IN → Indiana)
-5. Normalizes phone numbers to `(XXX) XXX-XXXX` format
-6. Writes the transformed data to a Snowflake staging table via Snowpipe Streaming
-7. Can be exported as JSON and imported into other Openflow environments
+1. **Connects** to Oracle via JDBC using the ojdbc8 driver
+2. **Executes** a 6-table join query on a nightly CRON schedule (10 PM UTC weeknights)
+3. **Standardizes** date fields to ISO format (`yyyy-MM-dd`)
+4. **Decodes** state codes (IL → Illinois, TX → Texas, OH → Ohio, IN → Indiana)
+5. **Normalizes** phone numbers to `(XXX) XXX-XXXX` format
+6. **Writes** the transformed data to a Snowflake staging table via Snowpipe Streaming
+7. **Exports** as a JSON flow definition for reuse in other environments
